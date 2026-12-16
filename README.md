@@ -31,13 +31,13 @@ The typical workflow is: define the images and configs you want to offer, then l
 ### 1. Apply CRDs
 
 ```bash
-kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.10.0/crds.json
+kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.11.0/crds.json
 ```
 
 ### 2. Deploy the operator
 
 ```bash
-kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.10.0/operator.yaml
+kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.11.0/operator.yaml
 ```
 
 > The operator image is pulled from Docker Hub at `gomomento/valkey-operator`.
@@ -621,7 +621,7 @@ kubectl -n valkey-operator logs deployment/valkey-operator
 |---|---|
 | `Creating` | Bootstrap in progress. The spec is frozen until the cluster reaches `Active` — edits are rejected at admission. |
 | `Active` | The cluster is formed and serving. |
-| `Updating` | A rolling change (upgrade, scale, reshard) is in progress. |
+| `Updating` | A rolling change (upgrade, scale, reshard) is in progress, or the cluster lost every active member and is being rebuilt (see `Available` below). |
 | `Invalid` | A running cluster hit a recoverable problem — most commonly a broken or expired TLS Secret. `status.message` explains what's wrong. Fix the underlying issue (correct or rotate the Secret) and the cluster returns to `Active` on its own; no need to recreate it. Never entered during creation. |
 | `Failed` | Terminal: the cluster could not be created — for example, its TLS Secret is missing or invalid, or the image's binary is older than the supported Valkey version floor. `status.message` explains; delete and recreate the cluster to retry. Prerequisites like TLS Secrets must exist and be valid before the cluster is created. |
 
@@ -630,6 +630,32 @@ condition in `status.conditions`: it turns `True` when the cert is within
 30 days of expiry (the cluster stays `Active`). Alert on it to catch
 rotations before they lapse.
 
+If every active member of a cluster is lost — for example, a cluster
+without replicas whose only pod is OOMKilled — its data is gone. The operator
+reports this as:
+
+- state `Updating`, and `False` in the `Available` column of
+  `kubectl get valkeycluster`
+- an `Available` condition with status `False` and reason `TotalLoss`
+- `status.message` naming the lost pods and why each was lost (for example
+  `my-cluster-ab12c: OOMKilled`)
+- a `Warning` event with reason `TotalLoss`, shown by `kubectl describe`,
+  published once when the loss is first detected
+
+The operator then rebuilds the cluster automatically, empty: a new pod
+comes up as a primary owning every slot, and from there the cluster grows
+back to its configured shards and replicas the same way it scales. The lost
+pods are retired along the way. Once the new primary serves, the `Available`
+condition turns `True` with reason `RebuiltAfterTotalLoss` and the message
+clears; the state returns to `Active` when the rebuild finishes. Nothing the
+cluster held before the loss comes back. A cluster without replicas loses a
+shard's data whenever that shard's pod is lost, so use replicas wherever the
+data matters.
+
+The `Available` condition is written only after such a loss, so a cluster
+that never lost availability shows an empty `Available` column. Alert on
+`Available=False`.
+
 ---
 
 ## Upgrade the operator
@@ -637,16 +663,20 @@ rotations before they lapse.
 Apply the updated CRDs and operator manifest:
 
 ```bash
-kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.10.0/crds.json
-kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.10.0/operator.yaml
+kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.11.0/crds.json
+kubectl apply -f https://github.com/momentohq/valkey-operator/releases/download/v0.11.0/operator.yaml
 kubectl -n valkey-operator rollout status deployment/valkey-operator
 ```
+
+A cluster that earlier versions left stuck after losing every member (see
+[Check cluster status](#check-cluster-status)) is rebuilt empty as soon as the
+upgraded operator starts.
 
 ---
 
 ## Uninstall
 
-> These commands reference `v0.10.0`. If you installed a different version, use that one instead — check the deployed tag with `kubectl -n valkey-operator get deployment valkey-operator -o jsonpath='{.spec.template.spec.containers[0].image}'`.
+> These commands reference `v0.11.0`. If you installed a different version, use that one instead — check the deployed tag with `kubectl -n valkey-operator get deployment valkey-operator -o jsonpath='{.spec.template.spec.containers[0].image}'`.
 
 Metering records hold a finalizer, so they must be exported and released before the operator can be removed. Do this in order — releasing while clusters still exist would let the operator recreate the records, and releasing after the operator is gone leaves nothing to process the annotation.
 
@@ -662,10 +692,10 @@ kubectl annotate valkeymeteringrecords -n valkey-operator --all \
   valkey.gomomento.com/release=true
 
 # Remove the operator
-kubectl delete -f https://github.com/momentohq/valkey-operator/releases/download/v0.10.0/operator.yaml
+kubectl delete -f https://github.com/momentohq/valkey-operator/releases/download/v0.11.0/operator.yaml
 
 # Remove CRDs — also deletes any remaining custom resources
-kubectl delete -f https://github.com/momentohq/valkey-operator/releases/download/v0.10.0/crds.json
+kubectl delete -f https://github.com/momentohq/valkey-operator/releases/download/v0.11.0/crds.json
 ```
 
 The release step issues one request per record, so on a large fleet it can take a few minutes. It is safe to re-run.
